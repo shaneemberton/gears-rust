@@ -155,6 +155,7 @@ async fn a_bound_producer_delivers_committed_events_retries_dispatch_and_drops_r
         bss_products_sdk::PricingReferenceRegistry(Arc::new(Script::default())),
     ));
     hub.register::<dyn EventBrokerApi>(broker.broker());
+    bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(AuthoringState::new(db, hub).await.unwrap());
 
     // The broker refuses every dispatch for now (a real `RateLimited` on its publish path):
@@ -336,14 +337,15 @@ async fn pooled_state() -> (
         bss_products_sdk::PricingReferenceRegistry(Arc::new(Script::default())),
     ));
     hub.register::<dyn EventBrokerApi>(broker.broker());
+    bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(
         AuthoringState::new(toolkit_db::DBProvider::new(db), hub)
             .await
             .unwrap(),
     );
-    // Let the outbox's first reconcile pass run on the empty queue, so that only a wake, or the
-    // reconciler's next pass a minute later, can move a row written after this.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Wait for the outbox's first reconcile pass to run on the empty queue, so that only a wake,
+    // or the reconciler's next pass a minute later, can move a row written after this.
+    state.first_reconcile_pass().await;
     (state, Uuid::new_v4(), dsn, broker)
 }
 
@@ -591,6 +593,7 @@ async fn bind_with(
         bss_products_sdk::PricingReferenceRegistry(Arc::new(Script::default())),
     ));
     hub.register::<dyn EventBrokerApi>(broker.broker());
+    bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     AuthoringState::new(db, hub)
         .await
         .map(|state| (Arc::new(state), dsn, broker))

@@ -4,6 +4,7 @@
 #[path = "../policy_support/mod.rs"]
 pub mod policy_support;
 use axum::{Router, body::Body, http::Request};
+use bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use toolkit_security::SecurityContext;
@@ -79,6 +80,21 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
         authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
+/// Put a Settings Service reader into `hub`: one that knows pricing's declared settings, answers
+/// their defaults until a test sets a value, and refuses a read made inside a transaction of the
+/// database layer, as the Settings Service's own reader does.
+pub fn settings_reader_in(
+    hub: &toolkit::ClientHub,
+    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+) -> Arc<FakeSettingsReader> {
+    FakeSettingsReader::new()
+        .refusing_reads_in_transactions(db.db())
+        .install(hub)
+}
+/// The Settings Service reader [`settings_reader_in`] put into `hub`.
+pub fn settings_reader_of(hub: &toolkit::ClientHub) -> Arc<FakeSettingsReader> {
+    hub.get::<FakeSettingsReader>().unwrap()
+}
 /// Authoring state over any database, with the scripted registry in its hub.
 pub async fn state_on(
     db: toolkit_db::DBProvider<toolkit_db::DbError>,
@@ -104,6 +120,7 @@ pub async fn state_with_clock(
     hub.register::<bss_products_sdk::PricingReferenceRegistry>(Arc::new(
         bss_products_sdk::PricingReferenceRegistry(registry),
     ));
+    settings_reader_in(&hub, &db);
     Arc::new(
         bss_pricing::api::rest::authoring::AuthoringState::new(db, hub)
             .await
@@ -302,6 +319,7 @@ impl Fixture {
         hub.register::<bss_products_sdk::PricingReferenceRegistry>(Arc::new(
             bss_products_sdk::PricingReferenceRegistry(registry),
         ));
+        settings_reader_in(&hub, &db);
         let state = bss_pricing::api::rest::authoring::AuthoringState::new(db.clone(), hub)
             .await
             .unwrap();
@@ -432,6 +450,15 @@ impl Fixture {
                 every_subject: false,
             }),
         )))
+    }
+    /// The Settings Service reader the fixture's doors read the tenant settings from.
+    pub fn settings(&self) -> Arc<FakeSettingsReader> {
+        settings_reader_of(&self.state.hub)
+    }
+    /// The fixture tenant sets the setting `name` to `value` in the Settings Service.
+    pub fn set_setting(&self, name: &str, value: Value) {
+        self.settings()
+            .set(self.ctx.subject_tenant_id(), name, value);
     }
     /// Call as another principal of the same tenant.
     pub async fn call_as(
@@ -579,6 +606,10 @@ pub struct Script {
     pub skus_down: std::sync::atomic::AtomicBool,
     /// When set, the SKU's `usage_type_ref` replaces the fixture's `vm-hours`.
     pub usage_type_ref: std::sync::Mutex<Option<String>>,
+    /// When set, the SKU has no unit.
+    pub unitless: std::sync::atomic::AtomicBool,
+    /// When set, the SKU has its unit until the first reserve and none after it (D-565).
+    pub unit_lost_on_reserve: std::sync::atomic::AtomicBool,
 }
 impl Script {
     pub fn set(&self, mode: usize) {
@@ -769,9 +800,10 @@ impl ReferenceRegistryV1 for Script {
                 SkuType::Bundle
             } else if mode == 11 {
                 SkuType::Recurring
-            } else if mode == 21 && Self::count(&self.reserve_calls) == 0 {
-                // D-427: the door's read sees a one-time SKU; the re-read after the reserve sees
-                // the type the reservation froze, usage, which does not allow `flat`.
+            } else if mode == 23 || (mode == 21 && Self::count(&self.reserve_calls) == 0) {
+                // Mode 23 is a one-time SKU. Mode 21 (D-427): the door's read sees a one-time
+                // SKU; the re-read after the reserve sees the type the reservation froze, usage,
+                // which does not allow `flat`.
                 SkuType::OneTime
             } else {
                 SkuType::Usage
@@ -799,7 +831,16 @@ impl ReferenceRegistryV1 for Script {
                     .clone()
                     .unwrap_or_else(|| "vm-hours".into()),
             ),
-            unit: Some("VM\u{b7}hour".into()),
+            unit: if self.unitless.load(Ordering::SeqCst)
+                || (self.unit_lost_on_reserve.load(Ordering::SeqCst)
+                    && Self::count(&self.reserve_calls) > 0)
+            {
+                None
+            } else if matches!(mode, 11 | 23) {
+                Some("seat".into())
+            } else {
+                Some("VM\u{b7}hour".into())
+            },
             // Mode 4 is a fenced SKU: a pending type change refuses every new reference.
             type_change_pending: mode == 4,
             retire_pending: mode == 22,

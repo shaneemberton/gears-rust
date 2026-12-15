@@ -168,6 +168,7 @@ impl Deployment {
             bss_pricing::module::BssPricingGear::default().migrations(),
         )
         .await;
+        bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
         let state = Arc::new(
             AuthoringState::new(toolkit_db::DBProvider::new(pricing_db), hub.clone())
                 .await
@@ -306,7 +307,7 @@ async fn an_archived_book_releases_its_sku_which_then_retires_and_archives() {
         .products(
             Method::POST,
             "/skus",
-            Some(json!({"code": "SEAT", "name": "Seat", "type": "recurring"})),
+            Some(json!({"code": "SEAT", "name": "Seat", "type": "recurring", "unit": "seat"})),
             None,
         )
         .await;

@@ -2377,6 +2377,39 @@ async fn the_managed_lifecycle_runs_the_delivery_loop_beside_the_consumer_and_st
     // ... and the cache invalidation consumer beside it.
     assert!(log.contains("cache invalidation consumer started"), "{log}");
     assert!(log.contains("cache invalidation consumer stopped"), "{log}");
+    // ... and the domain event delivery.
+    assert!(log.contains("domain event delivery started"), "{log}");
+    assert!(log.contains("domain event delivery stopped"), "{log}");
+}
+
+#[tokio::test]
+async fn the_gear_has_one_change_publisher_and_one_delivery_of_its_queue() {
+    let inner = crate::test_support::ResolutionHarness::new().await;
+    let secrets = std::sync::Arc::new(crate::test_support::RecordingSecrets::default());
+    let gear = gear_with_writes(&inner, &secrets);
+    // Every component queues on the same publisher, so the events of the
+    // writer, the admin and the reconciler leave in the order they were raised.
+    let first = gear.change_publisher().expect("initialized");
+    let second = gear.change_publisher().expect("initialized");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _running = gear.spawn_domain_events(&cancel).expect("the first start");
+    let refusal = gear
+        .spawn_domain_events(&cancel)
+        .err()
+        .expect("the queue has one delivery");
+    assert!(refusal.to_string().contains("already started"));
+}
+
+#[tokio::test]
+async fn an_uninitialized_gear_refuses_to_start_the_domain_event_delivery() {
+    let gear = SettingsService::default();
+    let refusal = gear
+        .spawn_domain_events(&tokio_util::sync::CancellationToken::new())
+        .err()
+        .expect("no broker client to deliver with");
+    assert!(refusal.to_string().contains("not initialized"));
 }
 
 #[tokio::test]
@@ -2712,7 +2745,7 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     // A declaration retire's end-of-request step, on the admin init built.
     let admin = gear.declaration_admin.get().expect("the declaration admin");
     admin
-        .after_retire(harness.key("two").as_str(), true, "req-1")
+        .after_retire(harness.key("two").as_str(), true, "req-1", "admin")
         .await;
     assert_eq!(
         cache_invalidations(&broker),

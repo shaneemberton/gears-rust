@@ -4382,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4444,7 +4444,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service-sdk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",

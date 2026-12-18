@@ -911,3 +911,279 @@ async fn a_healthy_broker_is_untouched_by_the_budget_and_the_memory() {
     assert_eq!(metrics.all(), ["sent"; 15]);
     assert_eq!(published(&broker), 15);
 }
+
+// ---------------------------------------------------------------------------
+// Domain events
+// ---------------------------------------------------------------------------
+
+mod domain_events {
+    use super::*;
+    use crate::domain::ports::{ChangePublisher, ValueEvent};
+    use crate::infra::domain_events::{
+        BrokerChangePublisher, DomainEventDelivery, STOP_DRAIN, build_domain_event,
+    };
+    use settings_service_sdk::gts::{
+        DECLARATION_RETIRED_EVENT_TYPE, DECLARATION_SCHEMA, SECRET_USED_EVENT_TYPE,
+        VALUE_CHANGE_FAILED_EVENT_TYPE, VALUE_CHANGED_EVENT_TYPE,
+    };
+
+    const TENANT: Uuid = Uuid::from_u128(0x7e);
+    const KEY: &str = "gts.cf.core.settings.setting_type.v1~acme.settings.net.proxy.v1~";
+
+    fn changed() -> ValueEvent {
+        ValueEvent::Changed {
+            key: KEY.to_owned(),
+            tenant_id: TENANT,
+            actor: "admin-1".to_owned(),
+            change_set_id: Uuid::from_u128(0xc5),
+        }
+    }
+
+    fn failed() -> ValueEvent {
+        ValueEvent::ChangeFailed {
+            key: KEY.to_owned(),
+            tenant_id: TENANT,
+            actor: "admin-1".to_owned(),
+            reason: "validation failed on `value`: type_mismatch".to_owned(),
+            change_set_id: Uuid::from_u128(0xc5),
+        }
+    }
+
+    /// A fixture whose broker is plugged and whose root tenant is known.
+    async fn ready(mode: Mode) -> (Fixture, Arc<ScriptedBroker>) {
+        let f = plain();
+        let broker = plug(&f, mode);
+        assert!(f.client.resolve_once(&CancellationToken::new()).await);
+        (f, broker)
+    }
+
+    /// The delivery of a stopping gear: what is queued is published, then the
+    /// task ends.
+    async fn stop(delivery: DomainEventDelivery) {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        delivery.run(cancel).await;
+    }
+
+    fn types(broker: &ScriptedBroker) -> Vec<String> {
+        let published = broker.published.lock().unwrap();
+        published
+            .iter()
+            .map(|(_, event, _)| event.event_type().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_value_event_is_published_under_its_tenant_about_its_key() {
+        let event = build_domain_event(&changed(), ROOT).unwrap();
+        assert_eq!(*event.event_type(), VALUE_CHANGED_EVENT_TYPE);
+        assert_eq!(event.subject_tenant(), TENANT);
+        assert_eq!(event.subject(), KEY);
+        assert_eq!(*event.subject_type(), DECLARATION_SCHEMA);
+        assert_eq!(
+            event.data().cloned(),
+            Some(serde_json::json!({
+                "key": KEY,
+                "tenant": TENANT.to_string(),
+                "actor": "admin-1",
+                "change_set_id": Uuid::from_u128(0xc5),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_declaration_event_is_published_under_the_root_tenant() {
+        let retired = ValueEvent::DeclarationRetired {
+            key: KEY.to_owned(),
+            actor: "acme-gear".to_owned(),
+        };
+        let event = build_domain_event(&retired, ROOT).unwrap();
+        assert_eq!(*event.event_type(), DECLARATION_RETIRED_EVENT_TYPE);
+        assert_eq!(event.subject_tenant(), ROOT);
+        assert_eq!(
+            event.data().cloned(),
+            Some(serde_json::json!({ "key": KEY, "actor": "acme-gear" }))
+        );
+    }
+
+    #[test]
+    fn a_failure_and_a_secret_use_carry_their_reason_and_service_never_a_value() {
+        let failed = ValueEvent::ChangeFailed {
+            key: KEY.to_owned(),
+            tenant_id: TENANT,
+            actor: "admin-1".to_owned(),
+            reason: "validation failed on `value`: type_mismatch".to_owned(),
+            change_set_id: Uuid::from_u128(0xc5),
+        };
+        let event = build_domain_event(&failed, ROOT).unwrap();
+        assert_eq!(*event.event_type(), VALUE_CHANGE_FAILED_EVENT_TYPE);
+        assert_eq!(event.subject_tenant(), TENANT);
+        let used = ValueEvent::SecretUsed {
+            key: KEY.to_owned(),
+            tenant_id: TENANT,
+            resolving_service: "svc-1".to_owned(),
+            request_id: "rec-1".to_owned(),
+        };
+        let event = build_domain_event(&used, ROOT).unwrap();
+        assert_eq!(*event.event_type(), SECRET_USED_EVENT_TYPE);
+        let data = event.data().cloned().unwrap();
+        let mut names: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["key", "request_id", "resolving_service", "tenant"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_event_is_published_by_the_delivery_under_the_publishing_identity() {
+        let (f, broker) = ready(Mode::Accept).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        publisher.publish(changed()).await;
+        // Queued, not published: the publisher called nothing.
+        assert!(broker.published.lock().unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        {
+            let sent = broker.published.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let (ctx, event, ack) = &sent[0];
+            assert_eq!(ctx.subject_id(), service_principal());
+            assert_eq!(*event.event_type(), VALUE_CHANGED_EVENT_TYPE);
+            assert_eq!(*ack, Ack::Accepted);
+        }
+        cancel.cancel();
+        running.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_broker_costs_the_publisher_nothing_and_the_events_arrive_in_order() {
+        // Each publish is accepted 1.9 s in, inside the 2 s timeout: awaited
+        // by the changes, twenty of them would hold their request for 38 s.
+        let (f, broker) = ready(Mode::Slow(Duration::from_millis(1900))).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        let started = tokio::time::Instant::now();
+        for turn in 0..20 {
+            publisher
+                .publish(if turn % 2 == 0 { changed() } else { failed() })
+                .await;
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        tokio::time::sleep(Duration::from_secs(39)).await;
+        let expected: Vec<String> = (0..20)
+            .map(|turn| {
+                if turn % 2 == 0 {
+                    VALUE_CHANGED_EVENT_TYPE.to_owned()
+                } else {
+                    VALUE_CHANGE_FAILED_EVENT_TYPE.to_owned()
+                }
+            })
+            .collect();
+        assert_eq!(types(&broker), expected);
+        cancel.cancel();
+        running.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_broker_fails_each_event_and_never_mutes_the_request_path() {
+        let (f, broker) = ready(Mode::Stall).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let cancel = CancellationToken::new();
+        let (buf, _guard): (LogBuf, _) = capture();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        publisher.publish(changed()).await;
+        publisher.publish(failed()).await;
+        // Two timeouts of 2 s each, one after the other.
+        tokio::time::sleep(Duration::from_millis(4100)).await;
+        let log = logged(&buf);
+        let warned = log
+            .lines()
+            .filter(|l| l.contains(" WARN ") && l.contains("domain event not published"))
+            .count();
+        assert_eq!(warned, 2, "{log}");
+        assert!(broker.published.lock().unwrap().is_empty());
+        // The cache broadcast of the next request is not muted by them.
+        assert!(f.client.session().is_some());
+        cancel.cancel();
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_drops_the_newest_event_with_one_warn() {
+        let (f, broker) = ready(Mode::Accept).await;
+        let (publisher, delivery) = BrokerChangePublisher::with_capacity(Arc::clone(&f.client), 1);
+        let (buf, _guard): (LogBuf, _) = capture();
+        publisher.publish(changed()).await;
+        publisher.publish(failed()).await;
+        let log = logged(&buf);
+        let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("domain event dropped"), "{log}");
+        assert!(warned[0].contains("value_change_failed"), "{log}");
+        stop(delivery).await;
+        assert_eq!(types(&broker), [VALUE_CHANGED_EVENT_TYPE]);
+    }
+
+    #[tokio::test]
+    async fn before_the_root_tenant_is_known_an_event_is_only_logged() {
+        let f = plain();
+        let broker = plug(&f, Mode::Accept);
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        publisher.publish(changed()).await;
+        assert!(f.client.resolve_once(&CancellationToken::new()).await);
+        stop(delivery).await;
+        assert!(broker.published.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_event_queued_while_the_hub_holds_no_broker_is_dropped_quietly() {
+        let f = plain();
+        let broker = plug(&f, Mode::Accept);
+        assert!(f.client.resolve_once(&CancellationToken::new()).await);
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        publisher.publish(changed()).await;
+        f.hub.remove::<dyn EventBrokerApi>();
+        let (buf, _guard): (LogBuf, _) = capture();
+        stop(delivery).await;
+        assert!(broker.published.lock().unwrap().is_empty());
+        let log = logged(&buf);
+        assert!(!log.contains(" WARN "), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_event_is_one_warn_and_never_a_failure() {
+        let (f, _broker) = ready(Mode::Deny).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let (buf, _guard): (LogBuf, _) = capture();
+        publisher.publish(changed()).await;
+        stop(delivery).await;
+        let log = logged(&buf);
+        let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("domain event not published"), "{log}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_gear_publishes_what_is_queued_within_the_drain_and_counts_the_rest() {
+        // Accepted 0.9 s in: two fit the 2 s drain, the third is cut by it and
+        // the fourth never starts.
+        let (f, broker) = ready(Mode::Slow(Duration::from_millis(900))).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        for _ in 0..4 {
+            publisher.publish(changed()).await;
+        }
+        let (buf, _guard): (LogBuf, _) = capture();
+        let started = tokio::time::Instant::now();
+        stop(delivery).await;
+        assert_eq!(started.elapsed(), STOP_DRAIN);
+        assert_eq!(broker.published.lock().unwrap().len(), 2);
+        let log = logged(&buf);
+        let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("left unpublished at the stop"), "{log}");
+        assert!(warned[0].contains("left=2"), "{log}");
+        // The publisher outlives the delivery: a late event is dropped quietly.
+        publisher.publish(changed()).await;
+        assert!(!logged(&buf).contains("domain event dropped"));
+    }
+}

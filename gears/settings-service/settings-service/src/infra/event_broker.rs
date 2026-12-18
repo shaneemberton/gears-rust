@@ -348,17 +348,21 @@ impl EventBrokerClient {
             debug!(why, "the request publishes nothing");
             return None;
         }
-        let mut session = self.delivery_session()?;
+        let mut session = self.background_session()?;
         session.deadline = Some(Instant::now() + self.publish_timeout);
         session.memory = Some(Arc::clone(&self.memory));
         Some(session)
     }
 
-    /// A session for the delivery loop: each publish bounded by
+    /// A session for a background task — the activation delivery loop, the
+    /// domain event delivery: each publish bounded by
     /// `publish_timeout_seconds` on its own, no budget across publishes, and
     /// neither muted by nor feeding the request path's failure memory — the
-    /// loop's waits hold no request, and it retries at its next tick.
-    fn delivery_session(&self) -> Option<PublishSession> {
+    /// task's waits hold no request.
+    ///
+    /// `None` while no broker is in the hub or the root tenant is unknown.
+    #[must_use]
+    pub fn background_session(&self) -> Option<PublishSession> {
         Some(PublishSession {
             broker: self.broker()?,
             ctx: self.publishing_context()?,
@@ -377,10 +381,10 @@ pub struct PublishSession {
     broker: Arc<dyn EventBrokerApi>,
     ctx: SecurityContext,
     timeout: Duration,
-    /// The end of the request's publish budget; `None` for the delivery loop.
+    /// The end of the request's publish budget; `None` for a background task.
     deadline: Option<Instant>,
     /// The request path's failure memory, fed by this session's failures;
-    /// `None` for the delivery loop.
+    /// `None` for a background task.
     memory: Option<Arc<FailureMemory>>,
     /// Whether the broker accepted a publish of this session: a publish cut
     /// by the budget after one is the request's running out of time, not the
@@ -463,7 +467,7 @@ impl NotificationGateway for EventBrokerClient {
     }
 
     fn session(&self) -> Option<Box<dyn BroadcastSink>> {
-        Self::delivery_session(self).map(|session| Box::new(session) as Box<dyn BroadcastSink>)
+        Self::background_session(self).map(|session| Box::new(session) as Box<dyn BroadcastSink>)
     }
 
     fn notifications(
